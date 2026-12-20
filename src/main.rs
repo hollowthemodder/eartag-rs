@@ -1,7 +1,8 @@
 mod tags;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tags::{is_supported_audio_file, AudioTrack};
@@ -43,6 +44,9 @@ fn configure_theme(ctx: &egui::Context) {
 #[derive(Default)]
 struct EarTagApp {
     tracks: Vec<AudioTrack>,
+    watched_dirs: Vec<PathBuf>,
+    failed_paths: HashSet<PathBuf>,
+    last_dir_scan: Option<Instant>,
     selected: BTreeSet<usize>,
     filter: String,
     status_msg: Option<(String, bool)>,
@@ -59,19 +63,10 @@ impl EarTagApp {
         let mut added = 0usize;
         for p in paths {
             if p.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(p) {
-                    let mut sub: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|sp| sp.is_file() && is_supported_audio_file(sp))
-                        .collect();
-                    sub.sort();
-                    for sp in sub {
-                        if self.add_single_file(&sp) {
-                            added += 1;
-                        }
-                    }
+                if !self.watched_dirs.contains(p) {
+                    self.watched_dirs.push(p.clone());
                 }
+                added += self.scan_directory(p);
             } else if p.is_file() && is_supported_audio_file(p) && self.add_single_file(p) {
                 added += 1;
             }
@@ -81,8 +76,47 @@ impl EarTagApp {
         }
     }
 
+    fn scan_directory(&mut self, dir: &Path) -> usize {
+        let mut added = 0usize;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut sub: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|sp| sp.is_file() && is_supported_audio_file(sp))
+                .collect();
+            sub.sort();
+            for sp in sub {
+                if self.add_single_file(&sp) {
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    fn refresh_watched_dirs(&mut self) {
+        if self.watched_dirs.is_empty() {
+            return;
+        }
+        let dirs = self.watched_dirs.clone();
+        for dir in dirs {
+            self.scan_directory(&dir);
+        }
+        // Drop non-dirty tracks whose files were deleted from disk
+        let mut idx = 0usize;
+        while idx < self.tracks.len() {
+            if !self.tracks[idx].dirty && !self.tracks[idx].path.exists() {
+                self.tracks.remove(idx);
+                self.selected.clear();
+                self.cover_texture = None;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     fn add_single_file(&mut self, path: &Path) -> bool {
-        if self.tracks.iter().any(|t| t.path == path) {
+        if self.tracks.iter().any(|t| t.path == path) || self.failed_paths.contains(path) {
             return false;
         }
         match AudioTrack::load(path) {
@@ -91,6 +125,7 @@ impl EarTagApp {
                 true
             }
             Err(e) => {
+                self.failed_paths.insert(path.to_path_buf());
                 self.status_msg = Some((e, true));
                 false
             }
@@ -175,6 +210,18 @@ impl EarTagApp {
 
 impl eframe::App for EarTagApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.watched_dirs.is_empty() {
+            let should_scan = self
+                .last_dir_scan
+                .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                .unwrap_or(true);
+            if should_scan {
+                self.refresh_watched_dirs();
+                self.last_dir_scan = Some(Instant::now());
+            }
+            ctx.request_repaint_after(Duration::from_millis(1500));
+        }
+
         // Handle drag-and-drop files/folders
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -222,6 +269,8 @@ impl eframe::App for EarTagApp {
                 }
                 if !self.tracks.is_empty() && ui.button("Clear List").clicked() {
                     self.tracks.clear();
+                    self.watched_dirs.clear();
+                    self.failed_paths.clear();
                     self.selected.clear();
                     self.cover_texture = None;
                     self.status_msg = None;
