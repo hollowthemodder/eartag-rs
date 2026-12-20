@@ -25,6 +25,11 @@ fn main() -> eframe::Result<()> {
             configure_theme(&cc.egui_ctx);
             let mut app = EarTagApp::default();
             app.load_paths(&args);
+            let repaint_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(1200));
+                repaint_ctx.request_repaint();
+            });
             Ok(Box::new(app))
         }),
     )
@@ -99,19 +104,42 @@ impl EarTagApp {
             return;
         }
         let dirs = self.watched_dirs.clone();
+        let mut added = 0usize;
         for dir in dirs {
-            self.scan_directory(&dir);
+            added += self.scan_directory(&dir);
         }
         // Drop non-dirty tracks whose files were deleted from disk
+        let mut changed = added > 0;
+        let selected_paths: Vec<PathBuf> = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.tracks.get(i).map(|t| t.path.clone()))
+            .collect();
+
         let mut idx = 0usize;
         while idx < self.tracks.len() {
             if !self.tracks[idx].dirty && !self.tracks[idx].path.exists() {
                 self.tracks.remove(idx);
-                self.selected.clear();
                 self.cover_texture = None;
+                changed = true;
             } else {
                 idx += 1;
             }
+        }
+
+        if changed {
+            self.tracks.sort_by(|a, b| {
+                a.file_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.file_name.to_ascii_lowercase())
+            });
+            self.selected.clear();
+            for sp in selected_paths {
+                if let Some(pos) = self.tracks.iter().position(|t| t.path == sp) {
+                    self.selected.insert(pos);
+                }
+            }
+            self.cover_texture = None;
         }
     }
 
