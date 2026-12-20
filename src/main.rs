@@ -1,8 +1,8 @@
 mod tags;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use tags::{is_supported_audio_file, AudioTrack};
@@ -45,7 +45,7 @@ fn configure_theme(ctx: &egui::Context) {
 struct EarTagApp {
     tracks: Vec<AudioTrack>,
     watched_dirs: Vec<PathBuf>,
-    failed_paths: HashSet<PathBuf>,
+    failed_paths: HashMap<PathBuf, (u64, SystemTime)>,
     last_dir_scan: Option<Instant>,
     selected: BTreeSet<usize>,
     filter: String,
@@ -116,16 +116,37 @@ impl EarTagApp {
     }
 
     fn add_single_file(&mut self, path: &Path) -> bool {
-        if self.tracks.iter().any(|t| t.path == path) || self.failed_paths.contains(path) {
+        if self.tracks.iter().any(|t| t.path == path) {
             return false;
         }
+        let meta = std::fs::metadata(path).ok();
+        let sig = meta
+            .as_ref()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        if let Some((len, mtime)) = sig {
+            if len == 0 {
+                return false;
+            }
+            // Wait ~1s after last write so partially downloaded files finish writing
+            if mtime.elapsed().map(|d| d < Duration::from_secs(1)).unwrap_or(false) {
+                return false;
+            }
+            if self.failed_paths.get(path) == Some(&(len, mtime)) {
+                return false;
+            }
+        }
+
         match AudioTrack::load(path) {
             Ok(track) => {
+                self.failed_paths.remove(path);
                 self.tracks.push(track);
                 true
             }
             Err(e) => {
-                self.failed_paths.insert(path.to_path_buf());
+                if let Some(s) = sig {
+                    self.failed_paths.insert(path.to_path_buf(), s);
+                }
                 self.status_msg = Some((e, true));
                 false
             }
